@@ -1,0 +1,84 @@
+# ==============================================================================
+# Hornada Justa (BakeOps AI) — Monorepo .gitignore
+# ==============================================================================
+
+# --- Environment & Secrets (NEVER commit credentials) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+credentials.json
+
+# --- Python & ML Tooling ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# --- Heavy ML Datasets & Model Artifacts ---
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.xlsx
+*.xls
+*.tar.gz
+*.tgz
+*.zip
+*.joblib
+*.pkl
+*.pickle
+*.onnx
+*.bin
+*.pt
+*.pth
+*.h5
+ml/data/raw/*
+ml/data/processed/*
+!ml/data/raw/.gitkeep
+!ml/data/processed/.gitkeep
+
+# --- Node.js, Next.js & Frontend ---
+node_modules/
+.next/
+out/
+.vercel/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+frontend/coverage/
+
+# --- AWS, SAM & Amplify ---
+.aws-sam/
+.amplify/
+packaged.yaml
+*.cfn.json
+
+# --- OS & Editors ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
