@@ -1,0 +1,240 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Hornada Justa (BakeOps AI) Serverless Backend Stack in us-east-2:
+  DynamoDB Single-Table, least-privilege IAM Role, Python 3.11 Hexagonal Lambda, and API Gateway HTTP API v2.
+
+Parameters:
+  ArtifactsBucketName:
+    Type: String
+    Description: S3 bucket containing ML artifacts, product_catalog.json, backtest_report.json, and Lambda zip.
+  LambdaCodeS3Key:
+    Type: String
+    Description: S3 object key of the packaged Python 3.11 Lambda deployment zip.
+  SageMakerEndpointName:
+    Type: String
+    Default: hornada-justa-quantile-endpoint
+    Description: Deployed Amazon SageMaker Serverless Inference endpoint name in us-east-2.
+  BedrockModelId:
+    Type: String
+    Default: zai.glm-4.7-flash
+    Description: Primary Amazon Bedrock Converse model ID in us-east-2.
+  BedrockFallbackModelId:
+    Type: String
+    Default: deepseek.v3.2
+    Description: Secondary Amazon Bedrock Converse fallback model ID in us-east-2.
+  CorsAllowOrigin:
+    Type: String
+    Default: "*"
+    Description: Allowed CORS origin for Next.js frontend (Amplify URL or localhost in dev).
+
+Resources:
+  DynamoDBTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: HornadaJustaDecisions
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: GSI2
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Project
+          Value: HornadaJusta
+        - Key: Environment
+          Value: hackathon
+
+  BakeOpsApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/hornada-justa-api
+      RetentionInDays: 14
+
+  ApiLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: HornadaJustaApiLambdaExecRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: HornadaJustaApiLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeSageMakerQuantileEndpoint
+                Effect: Allow
+                Action:
+                  - sagemaker:InvokeEndpoint
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${SageMakerEndpointName}"
+              - Sid: InvokeBedrockFoundationModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/zai.glm-4.7-flash"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/deepseek.v3.2"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/google.gemma-3-12b-it"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockFallbackModelId}"
+              - Sid: ReadWriteDecisionsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt DynamoDBTable.Arn
+                  - !Sub "${DynamoDBTable.Arn}/index/*"
+              - Sid: ReadCatalogAndBacktestFromS3
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${ArtifactsBucketName}/*"
+              - Sid: WriteStructuredLambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/hornada-justa-api:*"
+
+  BakeOpsApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BakeOpsApiLogGroup
+    Properties:
+      FunctionName: hornada-justa-api
+      Runtime: python3.11
+      Architectures:
+        - x86_64
+      Handler: backend.src.interfaces.http.handler.lambda_handler
+      Role: !GetAtt ApiLambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactsBucketName
+        S3Key: !Ref LambdaCodeS3Key
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          APP_VERSION: "1.0.0"
+          SAGEMAKER_ENDPOINT_NAME: !Ref SageMakerEndpointName
+          SAGEMAKER_CONNECT_TIMEOUT_SECONDS: "5"
+          SAGEMAKER_READ_TIMEOUT_SECONDS: "25"
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_FALLBACK_MODEL_ID: !Ref BedrockFallbackModelId
+          BEDROCK_TIMEOUT_SECONDS: "10"
+          BEDROCK_MAX_TOKENS: "600"
+          BEDROCK_TEMPERATURE: "0.1"
+          DYNAMODB_TABLE_NAME: !Ref DynamoDBTable
+          ARTIFACTS_BUCKET_NAME: !Ref ArtifactsBucketName
+          PRODUCT_CATALOG_S3_KEY: reports/product_catalog.json
+          BACKTEST_REPORT_S3_KEY: reports/backtest_report.json
+          CATALOG_CACHE_TTL_SECONDS: "300"
+          CORS_ALLOW_ORIGIN: !Ref CorsAllowOrigin
+      Tags:
+        - Key: Project
+          Value: HornadaJusta
+
+  BakeOpsHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: hornada-justa-http-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref CorsAllowOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Correlation-Id
+        ExposeHeaders:
+          - X-Correlation-Id
+        MaxAge: 3600
+
+  BakeOpsHttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref BakeOpsHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt BakeOpsApiFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  BakeOpsHttpApiDefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref BakeOpsHttpApi
+      RouteKey: "$default"
+      Target: !Sub "integrations/${BakeOpsHttpApiIntegration}"
+
+  BakeOpsHttpApiDefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref BakeOpsHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+
+  BakeOpsApiLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt BakeOpsApiFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${BakeOpsHttpApi}/*"
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL for API Gateway HTTP API v2 in us-east-2
+    Value: !GetAtt BakeOpsHttpApi.ApiEndpoint
+  DynamoDBTableName:
+    Description: DynamoDB table name storing baking decisions
+    Value: !Ref DynamoDBTable
+  LambdaFunctionName:
+    Description: Lambda function name serving Hornada Justa API
+    Value: !Ref BakeOpsApiFunction
