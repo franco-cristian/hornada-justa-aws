@@ -1,0 +1,553 @@
+openapi: 3.1.0
+info:
+  title: Hornada Justa (BakeOps AI) API
+  version: 1.0.0
+  description: >
+    Shared HTTP contract between the Serverless Hexagonal Backend (AWS Lambda + API Gateway HTTP API in us-east-2)
+    and the Next.js Frontend (AWS Amplify). Core principle: SageMaker predicts quantiles, pure Python domain
+    computes Newsvendor optimal quantities, Bedrock explains in Spanish, and the baker decides.
+servers:
+  - url: https://{apiId}.execute-api.us-east-2.amazonaws.com
+    description: AWS API Gateway HTTP API v2 (us-east-2)
+    variables:
+      apiId:
+        default: example
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Service health and AWS runtime metadata
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/catalog:
+    get:
+      operationId: getCatalog
+      summary: List Top-5 baked products with real pricing and preloaded recent history
+      responses:
+        "200":
+          description: Top-5 product catalog loaded from S3
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogResponse"
+        "500":
+          $ref: "#/components/responses/ProblemError"
+
+  /api/v1/backtest:
+    get:
+      operationId: getBacktestReport
+      summary: Walk-forward backtest report comparing Hornada Justa vs. Baseline Naive
+      responses:
+        "200":
+          description: Backtest report with censored-demand methodology note
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BacktestReportResponse"
+        "500":
+          $ref: "#/components/responses/ProblemError"
+
+  /api/v1/decisions:
+    get:
+      operationId: listDecisions
+      summary: List the 20 most recent baking decisions stored in DynamoDB
+      responses:
+        "200":
+          description: Ordered list of decisions (newest first)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionListResponse"
+        "500":
+          $ref: "#/components/responses/ProblemError"
+    post:
+      operationId: generateDecision
+      summary: Generate an optimal daily baking decision using SageMaker, Newsvendor, Bedrock, and DynamoDB
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GenerateDecisionRequest"
+      responses:
+        "200":
+          description: Decision generated and persisted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionResponse"
+        "400":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+        "503":
+          $ref: "#/components/responses/ProblemError"
+
+  /api/v1/simulate:
+    post:
+      operationId: simulateWhatIf
+      summary: Instantaneous What-If Newsvendor recalculation and sensitivity curve (< 30 ms, no Bedrock)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SimulateWhatIfRequest"
+      responses:
+        "200":
+          description: What-If simulation result and P10-P90 profit sensitivity curve
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimulateWhatIfResponse"
+        "400":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+
+  /api/v1/decisions/{decision_id}/actual:
+    patch:
+      operationId: recordActualSales
+      summary: Record end-of-day actual units sold and compute realized profit/waste vs. naive baseline
+      parameters:
+        - name: decision_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordActualSalesRequest"
+      responses:
+        "200":
+          description: Decision updated with realized end-of-day economics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionResponse"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+
+components:
+  responses:
+    ProblemError:
+      description: RFC 7807 Problem Details error response
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+
+  schemas:
+    StrategyName:
+      type: string
+      enum:
+        - newsvendor_optimal
+        - waste_guard
+
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - region
+        - version
+        - sagemaker_endpoint
+        - bedrock_model_id
+        - bedrock_fallback_model_id
+      properties:
+        status:
+          type: string
+        region:
+          type: string
+        version:
+          type: string
+        sagemaker_endpoint:
+          type: string
+        bedrock_model_id:
+          type: string
+        bedrock_fallback_model_id:
+          type: string
+
+    QuantilesMap:
+      type: object
+      additionalProperties: false
+      required: [p10, p20, p30, p40, p50, p60, p70, p80, p90]
+      properties:
+        p10: { type: number, minimum: 0 }
+        p20: { type: number, minimum: 0 }
+        p30: { type: number, minimum: 0 }
+        p40: { type: number, minimum: 0 }
+        p50: { type: number, minimum: 0 }
+        p60: { type: number, minimum: 0 }
+        p70: { type: number, minimum: 0 }
+        p80: { type: number, minimum: 0 }
+        p90: { type: number, minimum: 0 }
+
+    FeatureDriver:
+      type: object
+      additionalProperties: false
+      required: [feature, importance, value]
+      properties:
+        feature: { type: string }
+        importance: { type: number }
+        value: { type: number }
+
+    CopilotNarrative:
+      type: object
+      additionalProperties: false
+      required:
+        - headline
+        - action_steps
+        - risk_explanation
+        - operational_tip
+        - source
+        - model_id
+      properties:
+        headline:
+          type: string
+        action_steps:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: string
+        risk_explanation:
+          type: string
+        operational_tip:
+          type: string
+        source:
+          type: string
+          enum: [bedrock, deterministic_fallback]
+        model_id:
+          type: string
+
+    DecisionTelemetry:
+      type: object
+      additionalProperties: false
+      required: [sagemaker_ms, bedrock_ms, total_ms, correlation_id]
+      properties:
+        sagemaker_ms: { type: number }
+        bedrock_ms: { type: number }
+        total_ms: { type: number }
+        correlation_id: { type: string }
+
+    ActualOutcome:
+      type: object
+      additionalProperties: false
+      required:
+        - actual_sold_units
+        - recorded_at
+        - actual_net_profit_eur
+        - actual_waste_units
+        - actual_stockout_units
+        - naive_net_profit_eur
+        - naive_waste_units
+        - realized_savings_vs_naive_eur
+        - realized_waste_reduction_units
+      properties:
+        actual_sold_units: { type: number, minimum: 0 }
+        recorded_at: { type: string, format: date-time }
+        actual_net_profit_eur: { type: number }
+        actual_waste_units: { type: number }
+        actual_stockout_units: { type: number }
+        naive_net_profit_eur: { type: number }
+        naive_waste_units: { type: number }
+        realized_savings_vs_naive_eur: { type: number }
+        realized_waste_reduction_units: { type: number }
+
+    GenerateDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - product_article
+        - target_date
+        - unit_price
+        - unit_cost
+      properties:
+        product_article:
+          type: string
+          minLength: 1
+          maxLength: 100
+        target_date:
+          type: string
+          format: date
+        unit_price:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 10000
+        unit_cost:
+          type: number
+          minimum: 0
+          maximum: 10000
+        salvage_value:
+          type: number
+          minimum: 0
+          maximum: 10000
+          default: 0.0
+        strategy:
+          $ref: "#/components/schemas/StrategyName"
+        recent_history:
+          type: array
+          minItems: 28
+          maxItems: 365
+          items:
+            type: number
+            minimum: 0
+            maximum: 100000
+        include_narrative:
+          type: boolean
+          default: true
+        display_currency:
+          type: string
+          enum: [EUR, USD, ARS, MXN, BRL, COP]
+          default: EUR
+        fx_rate:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100000
+          default: 1.0
+
+    DecisionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - decision_id
+        - created_at
+        - product_article
+        - target_date
+        - strategy
+        - unit_price
+        - unit_cost
+        - salvage_value
+        - recommended_quantity
+        - critical_fractile
+        - effective_quantile
+        - stockout_probability_pct
+        - expected_underage_cost_unit
+        - expected_overage_cost_unit
+        - expected_profit_at_p50
+        - baseline_naive_quantity
+        - estimated_waste_reduction_units
+        - quantiles
+        - top_drivers
+        - narrative
+        - telemetry
+        - actual_outcome
+      properties:
+        decision_id: { type: string }
+        created_at: { type: string, format: date-time }
+        product_article: { type: string }
+        target_date: { type: string, format: date }
+        strategy:
+          $ref: "#/components/schemas/StrategyName"
+        unit_price: { type: number }
+        unit_cost: { type: number }
+        salvage_value: { type: number }
+        recommended_quantity: { type: integer, minimum: 0 }
+        critical_fractile: { type: number }
+        effective_quantile: { type: number }
+        stockout_probability_pct: { type: number }
+        expected_underage_cost_unit: { type: number }
+        expected_overage_cost_unit: { type: number }
+        expected_profit_at_p50: { type: number }
+        baseline_naive_quantity: { type: integer, minimum: 0 }
+        estimated_waste_reduction_units: { type: number }
+        quantiles:
+          $ref: "#/components/schemas/QuantilesMap"
+        top_drivers:
+          type: array
+          items:
+            $ref: "#/components/schemas/FeatureDriver"
+        narrative:
+          oneOf:
+            - $ref: "#/components/schemas/CopilotNarrative"
+            - type: "null"
+        telemetry:
+          $ref: "#/components/schemas/DecisionTelemetry"
+        actual_outcome:
+          oneOf:
+            - $ref: "#/components/schemas/ActualOutcome"
+            - type: "null"
+
+    DecisionListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, count]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DecisionResponse"
+        count:
+          type: integer
+
+    SimulateWhatIfRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - unit_price
+        - unit_cost
+      properties:
+        unit_price:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 10000
+        unit_cost:
+          type: number
+          minimum: 0
+          maximum: 10000
+        salvage_value:
+          type: number
+          minimum: 0
+          maximum: 10000
+          default: 0.0
+        strategy:
+          $ref: "#/components/schemas/StrategyName"
+        quantiles:
+          $ref: "#/components/schemas/QuantilesMap"
+        product_article:
+          type: string
+        target_date:
+          type: string
+          format: date
+
+    SensitivityPoint:
+      type: object
+      additionalProperties: false
+      required:
+        - quantile
+        - quantity
+        - expected_profit
+        - stockout_probability_pct
+        - expected_waste_units
+      properties:
+        quantile: { type: number }
+        quantity: { type: integer }
+        expected_profit: { type: number }
+        stockout_probability_pct: { type: number }
+        expected_waste_units: { type: number }
+
+    SimulateTelemetry:
+      type: object
+      additionalProperties: false
+      required: [computation_ms, correlation_id]
+      properties:
+        computation_ms: { type: number }
+        correlation_id: { type: string }
+
+    SimulateWhatIfResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - strategy
+        - recommended_quantity
+        - critical_fractile
+        - effective_quantile
+        - stockout_probability_pct
+        - expected_underage_cost_unit
+        - expected_overage_cost_unit
+        - expected_profit_at_p50
+        - quantiles
+        - sensitivity_curve
+        - telemetry
+      properties:
+        strategy:
+          $ref: "#/components/schemas/StrategyName"
+        recommended_quantity: { type: integer }
+        critical_fractile: { type: number }
+        effective_quantile: { type: number }
+        stockout_probability_pct: { type: number }
+        expected_underage_cost_unit: { type: number }
+        expected_overage_cost_unit: { type: number }
+        expected_profit_at_p50: { type: number }
+        quantiles:
+          $ref: "#/components/schemas/QuantilesMap"
+        sensitivity_curve:
+          type: array
+          items:
+            $ref: "#/components/schemas/SensitivityPoint"
+        telemetry:
+          $ref: "#/components/schemas/SimulateTelemetry"
+
+    RecordActualSalesRequest:
+      type: object
+      additionalProperties: false
+      required: [actual_sold_units]
+      properties:
+        actual_sold_units:
+          type: number
+          minimum: 0
+          maximum: 100000
+
+    CatalogResponse:
+      type: object
+      additionalProperties: true
+      required: [generated_at, model_version, recent_history_days, products, censored_demand_note]
+      properties:
+        generated_at: { type: string }
+        model_version: { type: string }
+        recent_history_days: { type: integer }
+        products:
+          type: array
+          items:
+            type: object
+        censored_demand_note: { type: string }
+
+    BacktestReportResponse:
+      type: object
+      additionalProperties: true
+      required:
+        - generated_at
+        - model_version
+        - test_horizon_days
+        - test_start_date
+        - test_end_date
+        - global_summary
+        - products
+        - methodology_limitations
+      properties:
+        generated_at: { type: string }
+        model_version: { type: string }
+        test_horizon_days: { type: integer }
+        test_start_date: { type: string }
+        test_end_date: { type: string }
+        global_summary: { type: object }
+        products:
+          type: array
+          items:
+            type: object
+        methodology_limitations: { type: object }
+
+    ProblemDetails:
+      type: object
+      additionalProperties: false
+      required: [type, title, status, detail, instance, correlation_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        correlation_id: { type: string }
