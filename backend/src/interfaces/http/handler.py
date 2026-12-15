@@ -159,8 +159,10 @@ def handle_request(event: dict[str, Any], container: Container) -> dict[str, Any
 
         if method == "POST" and path == "/api/v1/decisions":
             body = _parse_json_body(event)
-            req = GenerateDecisionRequestDTO.model_validate(body)
-            resp = container.generate_decision.execute(request=req, correlation_id=correlation_id)
+            dec_req = GenerateDecisionRequestDTO.model_validate(body)
+            dec_resp = container.generate_decision.execute(
+                request=dec_req, correlation_id=correlation_id
+            )
             elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
             log_event(
                 level="INFO",
@@ -168,23 +170,30 @@ def handle_request(event: dict[str, Any], container: Container) -> dict[str, Any
                 correlation_id=correlation_id,
                 status="ok",
                 duration_ms=elapsed_ms,
-                details={"article": resp.product_article, "qty": resp.recommended_quantity},
+                details={
+                    "article": dec_resp.product_article,
+                    "qty": dec_resp.recommended_quantity,
+                },
             )
-            return _json_response(200, resp.model_dump(), allow_origin, correlation_id)
+            return _json_response(200, dec_resp.model_dump(), allow_origin, correlation_id)
 
         if method == "POST" and path == "/api/v1/simulate":
             body = _parse_json_body(event)
-            req = SimulateWhatIfRequestDTO.model_validate(body)
-            resp = container.simulate_what_if.execute(request=req, correlation_id=correlation_id)
-            return _json_response(200, resp.model_dump(), allow_origin, correlation_id)
+            sim_req = SimulateWhatIfRequestDTO.model_validate(body)
+            sim_resp = container.simulate_what_if.execute(
+                request=sim_req, correlation_id=correlation_id
+            )
+            return _json_response(200, sim_resp.model_dump(), allow_origin, correlation_id)
 
         patch_match = _PATCH_ACTUAL_RE.match(path) if method == "PATCH" else None
         if patch_match:
             decision_id = patch_match.group(1)
             body = _parse_json_body(event)
-            req = RecordActualSalesRequestDTO.model_validate(body)
-            resp = container.record_actual_sales.execute(decision_id=decision_id, request=req)
-            return _json_response(200, resp.model_dump(), allow_origin, correlation_id)
+            actual_req = RecordActualSalesRequestDTO.model_validate(body)
+            actual_resp = container.record_actual_sales.execute(
+                decision_id=decision_id, request=actual_req
+            )
+            return _json_response(200, actual_resp.model_dump(), allow_origin, correlation_id)
 
         return _problem_response(
             status=404,

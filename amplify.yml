@@ -1,4 +1,7 @@
 version: 1
+# Configuración de AWS Amplify Hosting (Monorepo con appRoot: frontend).
+# Nota: AWS Amplify Gen 3 utiliza el adaptador OpenNext con `output: "standalone"`
+# definido en `frontend/next.config.ts`, por lo que el artefacto de build es `.next`.
 applications:
   - appRoot: frontend
     frontend:
@@ -13,7 +16,7 @@ applications:
             - npm run lint
             - npm run build
       artifacts:
-        baseDirectory: out
+        baseDirectory: .next
         files:
           - "**/*"
       cache:
