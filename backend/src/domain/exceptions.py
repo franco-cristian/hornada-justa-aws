@@ -19,5 +19,9 @@ class DecisionNotFoundError(DomainError):
     """Raised when a persisted decision ID cannot be located."""
 
 
+class DecisionAlreadyClosedError(DomainError):
+    """Raised when attempting to record actual sales on an already closed decision."""
+
+
 class InferenceUnavailableError(DomainError):
     """Raised when demand quantile inference fails or returns invalid data."""

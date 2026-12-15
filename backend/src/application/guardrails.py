@@ -18,8 +18,16 @@ from backend.src.domain.entities import (
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _PRODUCTION_DIRECTIVE_RE = re.compile(
-    r"(?:hornear|producir|preparar|recomiendo|recomendamos|cantidad\s+óptima(?:\s+de)?)"
-    r"\s+(\d+)\b",
+    r"(?:hornea|horneá|hornear|producir|preparar|recomiendo|recomendamos|cantidad\s+óptima(?:\s+de)?)"
+    r"\s+(?:exactamente\s+|aproximadamente\s+|unos\s+)?(\d+)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_WASTE_PHRASE_RE = re.compile(
+    r"reducir\s+(?:la\s+)?merma\s+(?:estimada\s+)?en\s+-\d",
+    re.IGNORECASE,
+)
+_PRODUCTION_WASTE_CONFUSION_RE = re.compile(
+    r"reduc(?:e|ir)\s+(?:la\s+)?producci[oó]n\s+en\s+\d+(?:[.,]\d+)?",
     re.IGNORECASE,
 )
 
@@ -41,6 +49,58 @@ _FEATURE_LABELS_ES: dict[str, str] = {
     "cos_month": "ciclo anual",
     "product_id": "perfil histórico del producto",
 }
+
+
+def _format_grouped_number(
+    value: float,
+    decimals: int,
+    thousands_sep: str,
+    decimal_sep: str,
+) -> str:
+    raw = f"{value:,.{decimals}f}"
+    # Replace placeholders so swapping ',' and '.' never collides.
+    return raw.replace(",", "__TH__").replace(".", decimal_sep).replace("__TH__", thousands_sep)
+
+
+def format_display_amount(amount_eur: float, display_currency: str = "EUR", fx_rate: float = 1.0) -> str:
+    """Format an EUR-canonical monetary amount aligned 1:1 with the frontend currency formatter."""
+    code = display_currency.strip().upper() or "EUR"
+    converted = amount_eur * fx_rate
+
+    if code == "EUR":
+        return f"{_format_grouped_number(converted, 2, '.', ',')} €"
+    if code == "BRL":
+        return f"R$ {_format_grouped_number(converted, 2, '.', ',')}"
+    if code == "ARS":
+        return f"ARS ${_format_grouped_number(converted, 0, '.', ',')}"
+    if code == "COP":
+        return f"COP ${_format_grouped_number(converted, 0, '.', ',')}"
+    if code == "USD":
+        return f"USD ${_format_grouped_number(converted, 2, ',', '.')}"
+    if code == "MXN":
+        return f"MXN ${_format_grouped_number(converted, 2, ',', '.')}"
+    return f"{code} {_format_grouped_number(converted, 2, ',', '.')}"
+
+
+def describe_waste_delta(
+    waste_reduction_units: float,
+    baseline_naive_quantity: int,
+) -> str:
+    """Describe expected waste delta vs. naive baseline without negative-reduction phrasing."""
+    if waste_reduction_units > 0.0:
+        return (
+            f"Comparado con repetir la semana pasada ({baseline_naive_quantity} uds), "
+            f"esta meta permite reducir la merma estimada en {waste_reduction_units:.1f} unidades."
+        )
+    if waste_reduction_units < 0.0:
+        return (
+            f"Comparado con repetir la semana pasada ({baseline_naive_quantity} uds), "
+            f"esta meta permite sumar {abs(waste_reduction_units):.1f} unidades de cobertura adicional "
+            "para evitar quiebres de stock."
+        )
+    return (
+        f"Mantiene el mismo balance de unidades que repetir la semana pasada ({baseline_naive_quantity} uds)."
+    )
 
 
 class _RawLLMJSON(BaseModel):
@@ -73,7 +133,7 @@ class GuardrailViolationError(ValueError):
 
 
 class NumericalFidelityValidator:
-    """Validates Bedrock JSON structure and ensures the recommended quantity is never altered."""
+    """Validates Bedrock JSON structure and ensures the recommended quantity and sign logic stay intact."""
 
     @staticmethod
     def extract_and_validate(
@@ -111,12 +171,17 @@ class NumericalFidelityValidator:
         NumericalFidelityValidator.validate_narrative(
             narrative=narrative,
             expected_quantity=optimization.recommended_quantity,
+            waste_reduction_units=optimization.estimated_waste_reduction_units,
         )
         return narrative
 
     @staticmethod
-    def validate_narrative(narrative: CopilotNarrative, expected_quantity: int) -> None:
-        """Verify that narrative mentions expected_quantity and does not contradict it."""
+    def validate_narrative(
+        narrative: CopilotNarrative,
+        expected_quantity: int,
+        waste_reduction_units: float | None = None,
+    ) -> None:
+        """Verify exact recommended_quantity, forbid negative waste phrasing, and check mode coherence."""
         qty_token = str(expected_quantity)
         full_text = " ".join(
             [
@@ -132,9 +197,21 @@ class NumericalFidelityValidator:
                 f"LLM narrative omitted exact recommended_quantity ({expected_quantity})."
             )
 
+        if _NEGATIVE_WASTE_PHRASE_RE.search(full_text):
+            raise GuardrailViolationError(
+                "LLM narrative emitted forbidden negative waste reduction phrasing."
+            )
+
+        if _PRODUCTION_WASTE_CONFUSION_RE.search(full_text):
+            raise GuardrailViolationError(
+                "LLM narrative must state 'reduce la merma estimada en X unidades', never 'reduce la producción en X'."
+            )
+
         directive_targets = [
             int(match.group(1))
-            for match in _PRODUCTION_DIRECTIVE_RE.finditer(narrative.headline + " " + " ".join(narrative.action_steps))
+            for match in _PRODUCTION_DIRECTIVE_RE.finditer(
+                narrative.headline + " " + " ".join(narrative.action_steps)
+            )
         ]
         if any(val != expected_quantity for val in directive_targets):
             raise GuardrailViolationError(
@@ -142,9 +219,22 @@ class NumericalFidelityValidator:
                 f"with directive values {directive_targets}."
             )
 
+        if waste_reduction_units is not None:
+            lowered = full_text.lower()
+            if waste_reduction_units > 0.0 and "cobertura adicional" in lowered:
+                raise GuardrailViolationError(
+                    "LLM narrative mentioned 'cobertura adicional' while mode is REDUCE_MERMA."
+                )
+            if waste_reduction_units < 0.0 and (
+                "reducir la merma" in lowered or "reduce la merma" in lowered
+            ):
+                raise GuardrailViolationError(
+                    "LLM narrative mentioned 'reducir la merma' while mode is AUMENTA_COBERTURA."
+                )
+
 
 class DeterministicCopilotNarrator:
-    """Pure Python fallback narrator using verified domain numbers in professional Spanish."""
+    """Pure Python fallback narrator using verified domain numbers in neutral baker Spanish."""
 
     MODEL_ID: str = "deterministic-newsvendor-v1"
 
@@ -154,16 +244,24 @@ class DeterministicCopilotNarrator:
         optimization: OptimizationResult,
         forecast: QuantileForecast,
         top_drivers: tuple[FeatureDriver, ...],
+        display_currency: str = "EUR",
+        fx_rate: float = 1.0,
     ) -> CopilotNarrative:
-        """Build an actionable Spanish explanation guaranteed 100% numerically faithful."""
+        """Build an actionable Spanish explanation free of statistical jargon."""
         qty = optimization.recommended_quantity
         product_label = params.product_article.title()
         stockout_pct = optimization.stockout_probability_pct
         service_pct = round(100.0 - stockout_pct, 1)
-        p10 = round(forecast.p10)
-        p50 = round(forecast.p50)
-        p90 = round(forecast.p90)
-        waste_red = optimization.estimated_waste_reduction_units
+        low_sales = round(forecast.p10)
+        central_sales = round(forecast.p50)
+        high_sales = round(forecast.p90)
+
+        profit_str = format_display_amount(optimization.expected_profit_at_p50, display_currency, fx_rate)
+        price_str = format_display_amount(params.unit_price, display_currency, fx_rate)
+        cost_str = format_display_amount(params.unit_cost, display_currency, fx_rate)
+        salvage_str = format_display_amount(params.salvage_value, display_currency, fx_rate)
+        cu_str = format_display_amount(optimization.expected_underage_cost_unit, display_currency, fx_rate)
+        co_str = format_display_amount(optimization.expected_overage_cost_unit, display_currency, fx_rate)
 
         driver_names = [
             _FEATURE_LABELS_ES.get(driver.feature, driver.feature)
@@ -173,37 +271,34 @@ class DeterministicCopilotNarrator:
 
         headline = (
             f"Hornea {qty} unidades de {product_label} para el {params.target_date}, "
-            f"logrando un beneficio esperado de {optimization.expected_profit_at_p50:.2f} € en el escenario mediano."
+            f"proyectando una ganancia central de {profit_str}."
         )
 
-        if waste_red >= 0.0:
-            waste_step = (
-                f"Comparado con repetir la semana pasada ({optimization.baseline_naive_quantity} uds), "
-                f"esta meta reduce la merma esperada en {waste_red:.1f} unidades."
-            )
-        else:
-            waste_step = (
-                f"Aumenta ligeramente frente al método tradicional ({optimization.baseline_naive_quantity} uds) "
-                f"para capturar ventas con margen unitario de {optimization.expected_underage_cost_unit:.2f} €."
-            )
+        waste_step = describe_waste_delta(
+            waste_reduction_units=optimization.estimated_waste_reduction_units,
+            baseline_naive_quantity=optimization.baseline_naive_quantity,
+        )
 
         action_steps = (
-            f"Programa una hornada base de {qty} unidades de {product_label} (rango probable P10–P90: {p10} a {p90} uds).",
+            (
+                f"Programa una hornada base de {qty} unidades de {product_label} "
+                f"(rango probable de ventas: {low_sales} a {high_sales} uds)."
+            ),
             waste_step,
-            f"Monitorea el ritmo de salida a media mañana considerando que el pronóstico se apoya en {drivers_phrase}.",
+            f"Revisa el ritmo de salida a media mañana considerando que el cálculo se apoya en {drivers_phrase}.",
         )
 
         risk_explanation = (
-            f"Con un precio de {params.unit_price:.2f} €, costo de {params.unit_cost:.2f} € y recupero de "
-            f"{params.salvage_value:.2f} €, perder una venta cuesta {optimization.expected_underage_cost_unit:.2f} € "
-            f"frente a {optimization.expected_overage_cost_unit:.2f} € por unidad sobrante; por eso apuntamos al "
-            f"percentil {optimization.effective_quantile:.0%} ({service_pct:.1f}% nivel de servicio y "
-            f"{stockout_pct:.1f}% riesgo de quiebre, mediana esperada P50 = {p50} uds)."
+            f"Con un precio de venta de {price_str}, costo de {cost_str} y recupero de {salvage_str}, "
+            f"dejar de vender una unidad cuesta {cu_str} frente a {co_str} por unidad sobrante; por eso "
+            f"buscamos una protección contra agotamiento del {service_pct:.1f}% "
+            f"({stockout_pct:.1f}% probabilidad de quiebre, ventas centrales estimadas de {central_sales} uds)."
         )
 
         operational_tip = (
-            "Si notas demanda extraordinaria por clima o evento local antes del mediodía, evalúa una segunda "
-            "hornada corta; recuerda que el modelo aprende de ventas observadas (demanda censurada en días con quiebre)."
+            "Si notas mayor afluencia por clima o eventos del barrio antes del mediodía, evalúa una segunda "
+            "hornada corta; recuerda que el sistema aprende de ventas registradas (en días en que se agota el stock "
+            "pudo existir demanda adicional no capturada)."
         )
 
         return CopilotNarrative(

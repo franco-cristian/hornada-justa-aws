@@ -35,7 +35,10 @@ from backend.src.domain.entities import (
     ProductionParameters,
     QuantileForecast,
 )
-from backend.src.domain.exceptions import DecisionNotFoundError
+from backend.src.domain.exceptions import (
+    DecisionAlreadyClosedError,
+    DecisionNotFoundError,
+)
 from backend.src.domain.feature_builder import DomainFeatureBuilder
 from backend.src.domain.newsvendor import NewsvendorOptimizer
 
@@ -117,10 +120,13 @@ class GenerateDecisionUseCase:
                     optimization=optimization,
                     forecast=forecast,
                     top_drivers=top_drivers,
+                    display_currency=request.display_currency,
+                    fx_rate=request.fx_rate,
                 )
                 NumericalFidelityValidator.validate_narrative(
                     narrative=candidate,
                     expected_quantity=optimization.recommended_quantity,
+                    waste_reduction_units=optimization.estimated_waste_reduction_units,
                 )
                 narrative = candidate
             except Exception:  # noqa: BLE001 — narrator failure must fall back deterministically
@@ -129,6 +135,8 @@ class GenerateDecisionUseCase:
                     optimization=optimization,
                     forecast=forecast,
                     top_drivers=top_drivers,
+                    display_currency=request.display_currency,
+                    fx_rate=request.fx_rate,
                 )
 
         total_ms = round((time.perf_counter_ns() - total_start_ns) / 1_000_000.0, 3)
@@ -301,6 +309,10 @@ class RecordActualSalesUseCase:
         existing = self._repository.get_by_id(decision_id)
         if existing is None:
             raise DecisionNotFoundError(f"Decision '{decision_id}' not found.")
+        if existing.actual_outcome is not None:
+            raise DecisionAlreadyClosedError(
+                f"Decision '{decision_id}' already has a recorded actual outcome."
+            )
 
         outcome = self._optimizer.evaluate_actual_outcome(
             recommended_quantity=existing.recommended_quantity,

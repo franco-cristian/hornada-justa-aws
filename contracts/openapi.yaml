@@ -87,6 +87,8 @@ paths:
           $ref: "#/components/responses/ProblemError"
         "404":
           $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
         "422":
           $ref: "#/components/responses/ProblemError"
         "503":
@@ -112,6 +114,8 @@ paths:
         "400":
           $ref: "#/components/responses/ProblemError"
         "404":
+          $ref: "#/components/responses/ProblemError"
+        "409":
           $ref: "#/components/responses/ProblemError"
         "422":
           $ref: "#/components/responses/ProblemError"
@@ -140,6 +144,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/DecisionResponse"
         "404":
+          $ref: "#/components/responses/ProblemError"
+        "409":
           $ref: "#/components/responses/ProblemError"
         "422":
           $ref: "#/components/responses/ProblemError"
@@ -283,30 +289,45 @@ components:
         product_article:
           type: string
           minLength: 1
+          maxLength: 100
         target_date:
           type: string
           format: date
         unit_price:
           type: number
           exclusiveMinimum: 0
+          maximum: 10000
         unit_cost:
           type: number
           minimum: 0
+          maximum: 10000
         salvage_value:
           type: number
           minimum: 0
+          maximum: 10000
           default: 0.0
         strategy:
           $ref: "#/components/schemas/StrategyName"
         recent_history:
           type: array
           minItems: 28
+          maxItems: 365
           items:
             type: number
             minimum: 0
+            maximum: 100000
         include_narrative:
           type: boolean
           default: true
+        display_currency:
+          type: string
+          enum: [EUR, USD, ARS, MXN, BRL, COP]
+          default: EUR
+        fx_rate:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100000
+          default: 1.0
 
     DecisionResponse:
       type: object
@@ -392,12 +413,15 @@ components:
         unit_price:
           type: number
           exclusiveMinimum: 0
+          maximum: 10000
         unit_cost:
           type: number
           minimum: 0
+          maximum: 10000
         salvage_value:
           type: number
           minimum: 0
+          maximum: 10000
           default: 0.0
         strategy:
           $ref: "#/components/schemas/StrategyName"
@@ -475,6 +499,7 @@ components:
         actual_sold_units:
           type: number
           minimum: 0
+          maximum: 100000
 
     CatalogResponse:
       type: object
