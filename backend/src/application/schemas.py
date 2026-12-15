@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from backend.src.domain.entities import (
     ActualOutcome,
@@ -15,6 +15,11 @@ from backend.src.domain.entities import (
     SensitivityPoint,
     StrategyName,
 )
+
+DisplayCurrency = Annotated[
+    Literal["EUR", "USD", "ARS", "MXN", "BRL", "COP"],
+    BeforeValidator(lambda v: v.strip().upper() if isinstance(v, str) else v),
+]
 
 
 class _StrictDTO(BaseModel):
@@ -93,19 +98,23 @@ class ActualOutcomeDTO(_StrictDTO):
 
 
 class GenerateDecisionRequestDTO(_StrictDTO):
-    product_article: str = Field(min_length=1)
+    product_article: str = Field(min_length=1, max_length=100)
     target_date: date
-    unit_price: float = Field(gt=0.0)
-    unit_cost: float = Field(ge=0.0)
-    salvage_value: float = Field(default=0.0, ge=0.0)
+    unit_price: float = Field(gt=0.0, le=10000.0)
+    unit_cost: float = Field(ge=0.0, le=10000.0)
+    salvage_value: float = Field(default=0.0, ge=0.0, le=10000.0)
     strategy: StrategyName = "newsvendor_optimal"
-    recent_history: list[float] | None = Field(default=None, min_length=28)
+    recent_history: list[float] | None = Field(default=None, min_length=28, max_length=365)
     include_narrative: bool = True
+    display_currency: DisplayCurrency = "EUR"
+    fx_rate: float = Field(default=1.0, gt=0.0, le=100000.0)
 
     @model_validator(mode="after")
     def validate_history_values(self) -> GenerateDecisionRequestDTO:
-        if self.recent_history is not None and any(val < 0.0 for val in self.recent_history):
-            raise ValueError("recent_history cannot contain negative values.")
+        if self.recent_history is not None and any(
+            val < 0.0 or val > 100000.0 for val in self.recent_history
+        ):
+            raise ValueError("recent_history values must be between 0 and 100000.")
         return self
 
 
@@ -195,9 +204,9 @@ class DecisionListResponseDTO(_StrictDTO):
 
 
 class SimulateWhatIfRequestDTO(_StrictDTO):
-    unit_price: float = Field(gt=0.0)
-    unit_cost: float = Field(ge=0.0)
-    salvage_value: float = Field(default=0.0, ge=0.0)
+    unit_price: float = Field(gt=0.0, le=10000.0)
+    unit_cost: float = Field(ge=0.0, le=10000.0)
+    salvage_value: float = Field(default=0.0, ge=0.0, le=10000.0)
     strategy: StrategyName = "newsvendor_optimal"
     quantiles: QuantilesMapDTO | None = None
     product_article: str | None = None
@@ -248,7 +257,7 @@ class SimulateWhatIfResponseDTO(_StrictDTO):
 
 
 class RecordActualSalesRequestDTO(_StrictDTO):
-    actual_sold_units: float = Field(ge=0.0)
+    actual_sold_units: float = Field(ge=0.0, le=100000.0)
 
 
 def domain_narrative_from_dict(payload: dict[str, Any], source: NarrativeSource, model_id: str) -> CopilotNarrative:

@@ -35,11 +35,17 @@ from backend.src.domain.entities import (
     ProductionParameters,
     QuantileForecast,
 )
-from backend.src.domain.exceptions import DecisionNotFoundError, ProductNotFoundError
+from backend.src.domain.exceptions import (
+    DecisionAlreadyClosedError,
+    DecisionNotFoundError,
+    ProductNotFoundError,
+)
 from backend.src.infrastructure.bedrock_adapter import (
     BedrockConverseAdapter,
     CircuitBreakerState,
+    _build_user_prompt,
 )
+from backend.src.infrastructure.dynamodb_repository import DynamoDBDecisionRepository
 
 
 class FakeInferencePort:
@@ -71,6 +77,8 @@ class FakeNarratorPort:
         optimization: OptimizationResult,
         forecast: QuantileForecast,
         top_drivers: tuple[FeatureDriver, ...],
+        display_currency: str = "EUR",
+        fx_rate: float = 1.0,
     ) -> tuple[CopilotNarrative, float]:
         if self.mode == "raise":
             raise RuntimeError("Bedrock unavailable")
@@ -93,13 +101,13 @@ class FakeNarratorPort:
         qty = optimization.recommended_quantity
         return (
             CopilotNarrative(
-                headline=f"Hornea {qty} unidades de {params.product_article.title()} hoy.",
+                headline=f"Hornea {qty} unidades de {params.product_article.title()} hoy ({display_currency}).",
                 action_steps=(
                     f"Prepara exactamente {qty} unidades para cubrir la demanda prevista.",
                     f"Evita exceso frente al baseline de {optimization.baseline_naive_quantity} uds.",
                     "Revisa rotación a mediodía.",
                 ),
-                risk_explanation=f"Con cuantil {optimization.effective_quantile:.0%}, equilibras quiebre y merma.",
+                risk_explanation=f"Con cuantil {optimization.effective_quantile:.0%} y tasa {fx_rate}, equilibras quiebre y merma.",
                 operational_tip="Considera eventos locales y demanda censurada.",
                 source="bedrock",
                 model_id="zai.glm-4.7-flash",
@@ -319,3 +327,127 @@ def test_simulate_catalog_and_backtest_use_cases() -> None:
 
     assert GetCatalogUseCase(catalog).execute()["model_version"] == "1.0.0"
     assert GetBacktestReportUseCase(catalog).execute()["test_horizon_days"] == 56
+
+
+def test_negative_waste_phrasing_and_display_currency_fallback() -> None:
+    from backend.src.application.guardrails import DeterministicCopilotNarrator
+
+    params = ProductionParameters("TRADITIONAL BAGUETTE", "2022-10-01", 1.20, 0.48, 0.0)
+    forecast = QuantileForecast(120, 140, 155, 170, 185, 200, 215, 235, 260)
+    opt = OptimizationResult("newsvendor_optimal", 200, 0.6, 0.6, 40.0, 0.72, 0.48, 126.0, 170, -14.5)
+
+    narrator = DeterministicCopilotNarrator()
+    narrative = narrator.build_fallback(
+        params=params,
+        optimization=opt,
+        forecast=forecast,
+        top_drivers=(),
+        display_currency="ARS",
+        fx_rate=1100.0,
+    )
+    assert "reducir la merma" not in narrative.action_steps[1].lower()
+    assert "-14.5" not in narrative.action_steps[1]
+    assert "sumar 14.5 unidades de cobertura adicional" in narrative.action_steps[1]
+    assert "ARS $" in narrative.headline
+
+
+def test_guardrail_rejects_directive_negative_waste_and_mode_contradictions() -> None:
+    opt_reduce = OptimizationResult(
+        "newsvendor_optimal", 200, 0.6, 0.6, 40.0, 0.72, 0.48, 126.0, 220, 15.0
+    )
+
+    with pytest.raises(GuardrailViolationError):
+        NumericalFidelityValidator.extract_and_validate(
+            raw_text=json.dumps(
+                {
+                    "headline": "Hornear exactamente 999 unidades hoy para cubrir la demanda (200).",
+                    "action_steps": ["Paso 1", "Paso 2", "Paso 3"],
+                    "risk_explanation": "Explicación suficiente de riesgo.",
+                    "operational_tip": "Consejo operativo suficiente.",
+                }
+            ),
+            optimization=opt_reduce,
+            model_id="zai.glm-4.7-flash",
+        )
+
+    with pytest.raises(GuardrailViolationError):
+        NumericalFidelityValidator.extract_and_validate(
+            raw_text=json.dumps(
+                {
+                    "headline": "Hornea 200 unidades hoy.",
+                    "action_steps": [
+                        "Hornea 200 unidades.",
+                        "Permite reducir la merma en -5.0 unidades.",
+                        "Revisa ventas.",
+                    ],
+                    "risk_explanation": "Explicación suficiente de riesgo.",
+                    "operational_tip": "Consejo operativo suficiente.",
+                }
+            ),
+            optimization=opt_reduce,
+            model_id="zai.glm-4.7-flash",
+        )
+
+    with pytest.raises(GuardrailViolationError):
+        NumericalFidelityValidator.extract_and_validate(
+            raw_text=json.dumps(
+                {
+                    "headline": "Hornea 200 unidades hoy.",
+                    "action_steps": [
+                        "Hornea 200 unidades.",
+                        "Suma 15 unidades de cobertura adicional frente a la semana pasada.",
+                        "Revisa ventas.",
+                    ],
+                    "risk_explanation": "Explicación suficiente de riesgo.",
+                    "operational_tip": "Consejo operativo suficiente.",
+                }
+            ),
+            optimization=opt_reduce,
+            model_id="zai.glm-4.7-flash",
+        )
+
+    with pytest.raises(GuardrailViolationError):
+        NumericalFidelityValidator.extract_and_validate(
+            raw_text=json.dumps(
+                {
+                    "headline": "Hornea 200 unidades hoy.",
+                    "action_steps": [
+                        "Hornea 200 unidades.",
+                        "Reduce la producción en 5.5 unidades respecto a la semana anterior.",
+                        "Revisa ventas.",
+                    ],
+                    "risk_explanation": "Explicación suficiente de riesgo.",
+                    "operational_tip": "Consejo operativo suficiente.",
+                }
+            ),
+            optimization=opt_reduce,
+            model_id="zai.glm-4.7-flash",
+        )
+
+    params = ProductionParameters("TRADITIONAL BAGUETTE", "2022-10-01", 1.2, 0.48, 0.0)
+    forecast = QuantileForecast(120, 140, 155, 170, 185, 200, 215, 235, 260)
+    drivers = (FeatureDriver("rolling_mean_7", 0.3512, 166.4286),)
+    prompt_str = _build_user_prompt(params, opt_reduce, forecast, drivers)
+    assert "166.4286" not in prompt_str
+    assert "166.4" in prompt_str
+
+
+def test_dynamodb_conditional_update_raises_already_closed() -> None:
+    class ConditionalFailTable:
+        def query(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"Items": [{"PK": "DECISION#BAGUETTE", "SK": "TS#1#dec-1"}]}
+
+        def update_item(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ClientError(
+                error_response={"Error": {"Code": "ConditionalCheckFailedException", "Message": "Closed"}},
+                operation_name="UpdateItem",
+            )
+
+    class FakeDdbResource:
+        def Table(self, _name: str) -> ConditionalFailTable:
+            return ConditionalFailTable()
+
+    repo = DynamoDBDecisionRepository(table_name="Test", dynamodb_resource=FakeDdbResource())
+    outcome = ActualOutcome(190.0, "2026-12-14T22:00:00+00:00", 120.0, 10.0, 0.0, 100.0, 20.0, 20.0, 10.0)
+    with pytest.raises(DecisionAlreadyClosedError):
+        repo.update_actual_outcome("dec-1", outcome)

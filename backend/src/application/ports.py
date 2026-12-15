@@ -36,6 +36,8 @@ class CopilotNarratorPort(Protocol):
         optimization: OptimizationResult,
         forecast: QuantileForecast,
         top_drivers: tuple[FeatureDriver, ...],
+        display_currency: str = "EUR",
+        fx_rate: float = 1.0,
     ) -> tuple[CopilotNarrative, float]:
         """Return (CopilotNarrative, narrator_latency_ms)."""
         ...

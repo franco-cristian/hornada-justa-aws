@@ -13,6 +13,8 @@ from backend.src.application.use_cases import (
     RecordActualSalesUseCase,
     SimulateWhatIfUseCase,
 )
+from backend.src.domain.entities import FeatureDriver, QuantileForecast
+from backend.src.domain.exceptions import InferenceUnavailableError
 from backend.src.infrastructure.config import Settings
 from backend.src.infrastructure.container import Container
 from backend.src.interfaces.http.handler import handle_request
@@ -82,9 +84,11 @@ def test_http_routes_end_to_end_and_rfc7807_errors() -> None:
     assert opt_resp["statusCode"] == 204
     assert opt_resp["headers"]["Access-Control-Allow-Origin"] == "https://example.amplifyapp.com"
 
-    # GET /health
+    # GET /health + security headers
     health_resp = handle_request(_apigw_event("GET", "/health"), container)
     assert health_resp["statusCode"] == 200
+    assert health_resp["headers"]["X-Content-Type-Options"] == "nosniff"
+    assert health_resp["headers"]["Cache-Control"] == "no-store"
     assert json.loads(health_resp["body"])["region"] == "us-east-2"
 
     # GET /api/v1/catalog & /api/v1/backtest
@@ -164,6 +168,15 @@ def test_http_routes_end_to_end_and_rfc7807_errors() -> None:
     assert problem["status"] == 422
     assert problem["correlation_id"] == "test-corr-001"
 
+    # Duplicate PATCH on already closed decision -> 409 Conflict RFC 7807
+    conflict_resp = handle_request(
+        _apigw_event("PATCH", f"/api/v1/decisions/{decision_id}/actual", {"actual_sold_units": 195}),
+        container,
+    )
+    assert conflict_resp["statusCode"] == 409
+    assert conflict_resp["headers"]["Content-Type"] == "application/problem+json"
+    assert conflict_resp["headers"]["X-Content-Type-Options"] == "nosniff"
+
     # Unknown decision PATCH -> 404 RFC 7807
     not_found = handle_request(
         _apigw_event("PATCH", "/api/v1/decisions/dec-missing/actual", {"actual_sold_units": 10}),
@@ -171,3 +184,70 @@ def test_http_routes_end_to_end_and_rfc7807_errors() -> None:
     )
     assert not_found["statusCode"] == 404
     assert not_found["headers"]["Content-Type"] == "application/problem+json"
+
+    # Non-whitelisted display_currency -> 422 RFC 7807 (anti-prompt-injection)
+    bad_currency = handle_request(
+        _apigw_event(
+            "POST",
+            "/api/v1/decisions",
+            {
+                "product_article": "TRADITIONAL BAGUETTE",
+                "target_date": "2022-10-01",
+                "unit_price": 1.20,
+                "unit_cost": 0.48,
+                "display_currency": "HACK",
+            },
+        ),
+        container,
+    )
+    assert bad_currency["statusCode"] == 422
+    assert bad_currency["headers"]["Content-Type"] == "application/problem+json"
+
+
+def test_http_503_sanitizes_internal_sagemaker_errors() -> None:
+    class FailingInferencePort:
+        def predict_quantiles(
+            self,
+            product_id: int,
+            features: dict[str, float],
+        ) -> tuple[QuantileForecast, tuple[FeatureDriver, ...], float]:
+            raise InferenceUnavailableError(
+                "SageMaker endpoint 'secret-internal-endpoint' failed: ClientError AccessDenied"
+            )
+
+    base = _build_test_container()
+    failing_container = Container(
+        settings=base.settings,
+        generate_decision=GenerateDecisionUseCase(
+            FailingInferencePort(),
+            FakeNarratorPort(),
+            InMemoryDecisionRepository(),
+            FakeCatalogPort(),
+        ),
+        simulate_what_if=base.simulate_what_if,
+        get_catalog=base.get_catalog,
+        get_backtest_report=base.get_backtest_report,
+        list_decisions=base.list_decisions,
+        record_actual_sales=base.record_actual_sales,
+    )
+
+    resp = handle_request(
+        _apigw_event(
+            "POST",
+            "/api/v1/decisions",
+            {
+                "product_article": "TRADITIONAL BAGUETTE",
+                "target_date": "2022-10-01",
+                "unit_price": 1.20,
+                "unit_cost": 0.48,
+            },
+        ),
+        failing_container,
+    )
+    assert resp["statusCode"] == 503
+    assert resp["headers"]["Content-Type"] == "application/problem+json"
+    assert resp["headers"]["X-Content-Type-Options"] == "nosniff"
+    body = json.loads(resp["body"])
+    assert "secret-internal-endpoint" not in body["detail"]
+    assert "ClientError" not in body["detail"]
+    assert "temporarily unavailable" in body["detail"]

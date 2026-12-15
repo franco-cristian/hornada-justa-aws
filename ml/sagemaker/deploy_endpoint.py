@@ -107,15 +107,20 @@ def _ensure_sagemaker_role(
                 ),
             },
             {
+                "Sid": "GetEcrAuthToken",
+                "Effect": "Allow",
+                "Action": ["ecr:GetAuthorizationToken"],
+                "Resource": "*",
+            },
+            {
                 "Sid": "PullOfficialSklearnEcrImage",
                 "Effect": "Allow",
                 "Action": [
-                    "ecr:GetAuthorizationToken",
                     "ecr:BatchCheckLayerAvailability",
                     "ecr:GetDownloadUrlForLayer",
                     "ecr:BatchGetImage",
                 ],
-                "Resource": "*",
+                "Resource": f"arn:aws:ecr:{AWS_REGION}:257758044811:repository/sagemaker-scikit-learn",
             },
         ],
     }

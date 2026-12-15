@@ -131,7 +131,7 @@ Resources:
                 Action:
                   - s3:GetObject
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:s3:::${ArtifactsBucketName}/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${ArtifactsBucketName}/reports/*"
               - Sid: WriteStructuredLambdaLogs
                 Effect: Allow
                 Action:
@@ -219,6 +219,9 @@ Resources:
       ApiId: !Ref BakeOpsHttpApi
       StageName: "$default"
       AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
 
   BakeOpsApiLambdaPermission:
     Type: AWS::Lambda::Permission

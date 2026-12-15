@@ -7,6 +7,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 from backend.src.domain.entities import (
     ActualOutcome,
@@ -16,7 +17,10 @@ from backend.src.domain.entities import (
     FeatureDriver,
     QuantileForecast,
 )
-from backend.src.domain.exceptions import DecisionNotFoundError
+from backend.src.domain.exceptions import (
+    DecisionAlreadyClosedError,
+    DecisionNotFoundError,
+)
 
 
 def _to_ddb_value(value: Any) -> Any:
@@ -146,12 +150,26 @@ class DynamoDBDecisionRepository:
             "realized_savings_vs_naive_eur": outcome.realized_savings_vs_naive_eur,
             "realized_waste_reduction_units": outcome.realized_waste_reduction_units,
         }
-        resp = self._table.update_item(
-            Key={"PK": existing_raw["PK"], "SK": existing_raw["SK"]},
-            UpdateExpression="SET actual_outcome = :outcome",
-            ExpressionAttributeValues={":outcome": _to_ddb_value(outcome_payload)},
-            ReturnValues="ALL_NEW",
-        )
+        try:
+            resp = self._table.update_item(
+                Key={"PK": existing_raw["PK"], "SK": existing_raw["SK"]},
+                UpdateExpression="SET actual_outcome = :outcome",
+                ConditionExpression=(
+                    "attribute_exists(PK) AND "
+                    "(attribute_not_exists(actual_outcome) OR actual_outcome = :null_val)"
+                ),
+                ExpressionAttributeValues={
+                    ":outcome": _to_ddb_value(outcome_payload),
+                    ":null_val": None,
+                },
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise DecisionAlreadyClosedError(
+                    f"Decision '{decision_id}' already has a recorded actual outcome."
+                ) from exc
+            raise
         return self._to_domain(_from_ddb_value(resp["Attributes"]))
 
     def _get_raw_item_by_id(self, decision_id: str) -> dict[str, Any] | None:

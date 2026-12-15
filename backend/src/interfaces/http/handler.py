@@ -18,6 +18,7 @@ from backend.src.application.schemas import (
     SimulateWhatIfRequestDTO,
 )
 from backend.src.domain.exceptions import (
+    DecisionAlreadyClosedError,
     DecisionNotFoundError,
     DomainValidationError,
     InferenceUnavailableError,
@@ -37,6 +38,8 @@ def _cors_headers(allow_origin: str, correlation_id: str, content_type: str = "a
         "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Correlation-Id",
         "Access-Control-Expose-Headers": "X-Correlation-Id",
         "X-Correlation-Id": correlation_id,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
     }
 
 
@@ -226,6 +229,16 @@ def handle_request(event: dict[str, Any], container: Container) -> dict[str, Any
             correlation_id=correlation_id,
             allow_origin=allow_origin,
         )
+    except DecisionAlreadyClosedError as exc:
+        return _problem_response(
+            status=409,
+            problem_type="https://hornada-justa.dev/errors/decision-already-closed",
+            title="Decision Already Closed",
+            detail=str(exc),
+            instance=path,
+            correlation_id=correlation_id,
+            allow_origin=allow_origin,
+        )
     except InferenceUnavailableError as exc:
         elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
         log_event(
@@ -234,12 +247,13 @@ def handle_request(event: dict[str, Any], container: Container) -> dict[str, Any
             correlation_id=correlation_id,
             status="error",
             duration_ms=elapsed_ms,
+            details={"reason": str(exc)},
         )
         return _problem_response(
             status=503,
             problem_type="https://hornada-justa.dev/errors/inference-unavailable",
             title="Demand Inference Unavailable",
-            detail=str(exc),
+            detail="Demand forecast service is temporarily unavailable. Retry shortly using correlation_id for diagnostics.",
             instance=path,
             correlation_id=correlation_id,
             allow_origin=allow_origin,
